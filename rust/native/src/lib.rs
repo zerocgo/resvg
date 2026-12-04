@@ -1,6 +1,6 @@
 #[scarf::bridge]
 pub mod resvg {
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
     use ::resvg::tiny_skia::{Color, Pixmap, PixmapMut, Transform};
     use ::resvg::usvg::{self, fontdb};
@@ -9,6 +9,15 @@ pub mod resvg {
     #[scarf(pod)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Size {
+        pub width: f32,
+        pub height: f32,
+    }
+
+    #[scarf(pod)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Rect {
+        pub x: f32,
+        pub y: f32,
         pub width: f32,
         pub height: f32,
     }
@@ -46,6 +55,12 @@ pub mod resvg {
         InvalidDimensions { width: u32, height: u32 },
         BufferTooSmall { need: usize, got: usize },
         Render(String),
+        Font(String),
+    }
+
+    #[scarf(object)]
+    pub struct FontDatabase {
+        inner: Mutex<Arc<fontdb::Database>>,
     }
 
     #[scarf(object)]
@@ -62,16 +77,29 @@ pub mod resvg {
         }))
     }
 
-    fn parse_tree(svg: &[u8], with_fonts: bool) -> Result<usvg::Tree, ResvgError> {
+    fn parse_tree(
+        svg: &[u8],
+        fontdb: Option<Arc<fontdb::Database>>,
+    ) -> Result<usvg::Tree, ResvgError> {
         let mut opt = usvg::Options::default();
-        if with_fonts {
-            opt.fontdb = system_fontdb();
+        if let Some(db) = fontdb {
+            opt.fontdb = db;
         }
         usvg::Tree::from_data(svg, &opt).map_err(|e| ResvgError::Parse(e.to_string()))
     }
 
-    fn compute_layout(
-        src_size: usvg::Size,
+    fn rgba_byte_len(width: u32, height: u32) -> Result<usize, ResvgError> {
+        (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(ResvgError::InvalidDimensions { width, height })
+    }
+
+    fn compute_layout_rect(
+        x: f32,
+        y: f32,
+        sw: f32,
+        sh: f32,
         opts: RenderOptions,
     ) -> Result<(u32, u32, Transform), ResvgError> {
         let scale = if opts.scale > 0.0 && opts.scale.is_finite() {
@@ -79,9 +107,13 @@ pub mod resvg {
         } else {
             1.0
         };
-        let sw = src_size.width();
-        let sh = src_size.height();
-        if sw <= 0.0 || sh <= 0.0 {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !sw.is_finite()
+            || !sh.is_finite()
+            || sw <= 0.0
+            || sh <= 0.0
+        {
             return Err(ResvgError::InvalidDimensions {
                 width: 0,
                 height: 0,
@@ -131,16 +163,37 @@ pub mod resvg {
             }
         };
 
-        Ok((tw, th, Transform::from_scale(sx, sy)))
+        let mut transform = Transform::from_scale(sx, sy);
+        if x != 0.0 || y != 0.0 {
+            transform = transform.pre_translate(-x, -y);
+        }
+        Ok((tw, th, transform))
     }
 
-    fn render_pixmap(tree: &usvg::Tree, opts: RenderOptions) -> Result<Pixmap, ResvgError> {
-        let (w, h, transform) = compute_layout(tree.size(), opts)?;
-        let mut pixmap = Pixmap::new(w, h).ok_or(ResvgError::InvalidDimensions {
-            width: w,
-            height: h,
-        })?;
-        if let Some(rgba) = opts.background_rgba {
+    fn compute_layout(
+        src_size: usvg::Size,
+        opts: RenderOptions,
+    ) -> Result<(u32, u32, Transform), ResvgError> {
+        compute_layout_rect(0.0, 0.0, src_size.width(), src_size.height(), opts)
+    }
+
+    fn compute_region_layout(
+        region: Rect,
+        opts: RenderOptions,
+    ) -> Result<(u32, u32, Transform), ResvgError> {
+        compute_layout_rect(region.x, region.y, region.width, region.height, opts)
+    }
+
+    fn render_tree_pixmap(
+        tree: &usvg::Tree,
+        width: u32,
+        height: u32,
+        transform: Transform,
+        background_rgba: Option<u32>,
+    ) -> Result<Pixmap, ResvgError> {
+        let mut pixmap =
+            Pixmap::new(width, height).ok_or(ResvgError::InvalidDimensions { width, height })?;
+        if let Some(rgba) = background_rgba {
             let [r, g, b, a] = rgba.to_be_bytes();
             pixmap.fill(Color::from_rgba8(r, g, b, a));
         }
@@ -148,18 +201,102 @@ pub mod resvg {
         Ok(pixmap)
     }
 
+    fn render_tree_into(
+        tree: &usvg::Tree,
+        width: u32,
+        height: u32,
+        transform: Transform,
+        background_rgba: Option<u32>,
+        dst: &mut [u8],
+    ) -> Result<RasterInfo, ResvgError> {
+        let byte_len = rgba_byte_len(width, height)?;
+        if dst.len() < byte_len {
+            return Err(ResvgError::BufferTooSmall {
+                need: byte_len,
+                got: dst.len(),
+            });
+        }
+        let target = &mut dst[..byte_len];
+        let mut pixmap = PixmapMut::from_bytes(target, width, height)
+            .ok_or(ResvgError::InvalidDimensions { width, height })?;
+        if let Some(rgba) = background_rgba {
+            let [r, g, b, a] = rgba.to_be_bytes();
+            pixmap.fill(Color::from_rgba8(r, g, b, a));
+        } else {
+            pixmap.fill(Color::TRANSPARENT);
+        }
+        ::resvg::render(tree, transform, &mut pixmap);
+        Ok(RasterInfo {
+            width,
+            height,
+            byte_len,
+        })
+    }
+
+    impl FontDatabase {
+        fn lock_db(&self) -> MutexGuard<'_, Arc<fontdb::Database>> {
+            self.inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        fn snapshot(&self) -> Arc<fontdb::Database> {
+            Arc::clone(&self.lock_db())
+        }
+
+        #[scarf(export)]
+        pub fn new_empty() -> Self {
+            Self {
+                inner: Mutex::new(Arc::new(fontdb::Database::new())),
+            }
+        }
+
+        #[scarf(export)]
+        pub fn new_system() -> Self {
+            Self {
+                inner: Mutex::new(system_fontdb()),
+            }
+        }
+
+        #[scarf(export)]
+        pub fn load_font_data(&self, data: &[u8]) {
+            let mut guard = self.lock_db();
+            Arc::make_mut(&mut guard).load_font_data(data.to_vec());
+        }
+
+        #[scarf(export)]
+        pub fn load_font_file(&self, path: &str) -> Result<(), ResvgError> {
+            let mut guard = self.lock_db();
+            Arc::make_mut(&mut guard)
+                .load_font_file(path)
+                .map_err(|e| ResvgError::Font(e.to_string()))
+        }
+
+        #[scarf(export)]
+        pub fn face_count(&self) -> usize {
+            self.lock_db().len()
+        }
+    }
+
     impl Tree {
         #[scarf(export)]
         pub fn parse(svg: &[u8]) -> Result<Self, ResvgError> {
             Ok(Self {
-                inner: parse_tree(svg, false)?,
+                inner: parse_tree(svg, None)?,
             })
         }
 
         #[scarf(export)]
         pub fn parse_with_system_fonts(svg: &[u8]) -> Result<Self, ResvgError> {
             Ok(Self {
-                inner: parse_tree(svg, true)?,
+                inner: parse_tree(svg, Some(system_fontdb()))?,
+            })
+        }
+
+        #[scarf(export)]
+        pub fn parse_with_fonts(svg: &[u8], fonts: &FontDatabase) -> Result<Self, ResvgError> {
+            Ok(Self {
+                inner: parse_tree(svg, Some(fonts.snapshot()))?,
             })
         }
 
@@ -173,12 +310,35 @@ pub mod resvg {
         }
 
         #[scarf(export)]
+        pub fn node_bbox(&self, id: &str) -> Option<Rect> {
+            let bbox = self.inner.node_by_id(id)?.abs_bounding_box()?;
+            Some(Rect {
+                x: bbox.x(),
+                y: bbox.y(),
+                width: bbox.width(),
+                height: bbox.height(),
+            })
+        }
+
+        #[scarf(export)]
         pub fn measure(&self, opts: RenderOptions) -> Result<RasterInfo, ResvgError> {
             let (width, height, _) = compute_layout(self.inner.size(), opts)?;
-            let byte_len = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|px| px.checked_mul(4))
-                .ok_or(ResvgError::InvalidDimensions { width, height })?;
+            let byte_len = rgba_byte_len(width, height)?;
+            Ok(RasterInfo {
+                width,
+                height,
+                byte_len,
+            })
+        }
+
+        #[scarf(export)]
+        pub fn measure_region(
+            &self,
+            opts: RenderOptions,
+            region: Rect,
+        ) -> Result<RasterInfo, ResvgError> {
+            let (width, height, _) = compute_region_layout(region, opts)?;
+            let byte_len = rgba_byte_len(width, height)?;
             Ok(RasterInfo {
                 width,
                 height,
@@ -188,7 +348,9 @@ pub mod resvg {
 
         #[scarf(export)]
         pub fn render_rgba(&self, opts: RenderOptions) -> Result<OwnedBytes, ResvgError> {
-            let pixmap = render_pixmap(&self.inner, opts)?;
+            let (width, height, transform) = compute_layout(self.inner.size(), opts)?;
+            let pixmap =
+                render_tree_pixmap(&self.inner, width, height, transform, opts.background_rgba)?;
             Ok(OwnedBytes::new(pixmap.take()))
         }
 
@@ -199,36 +361,51 @@ pub mod resvg {
             dst: &mut [u8],
         ) -> Result<RasterInfo, ResvgError> {
             let (width, height, transform) = compute_layout(self.inner.size(), opts)?;
-            let byte_len = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|px| px.checked_mul(4))
-                .ok_or(ResvgError::InvalidDimensions { width, height })?;
-            if dst.len() < byte_len {
-                return Err(ResvgError::BufferTooSmall {
-                    need: byte_len,
-                    got: dst.len(),
-                });
-            }
-            let target = &mut dst[..byte_len];
-            let mut pixmap = PixmapMut::from_bytes(target, width, height)
-                .ok_or(ResvgError::InvalidDimensions { width, height })?;
-            if let Some(rgba) = opts.background_rgba {
-                let [r, g, b, a] = rgba.to_be_bytes();
-                pixmap.fill(Color::from_rgba8(r, g, b, a));
-            } else {
-                pixmap.fill(Color::TRANSPARENT);
-            }
-            ::resvg::render(&self.inner, transform, &mut pixmap);
-            Ok(RasterInfo {
+            render_tree_into(
+                &self.inner,
                 width,
                 height,
-                byte_len,
-            })
+                transform,
+                opts.background_rgba,
+                dst,
+            )
+        }
+
+        #[scarf(export)]
+        pub fn render_region_rgba(
+            &self,
+            opts: RenderOptions,
+            region: Rect,
+        ) -> Result<OwnedBytes, ResvgError> {
+            let (width, height, transform) = compute_region_layout(region, opts)?;
+            let pixmap =
+                render_tree_pixmap(&self.inner, width, height, transform, opts.background_rgba)?;
+            Ok(OwnedBytes::new(pixmap.take()))
+        }
+
+        #[scarf(export)]
+        pub fn render_region_rgba_into(
+            &self,
+            opts: RenderOptions,
+            region: Rect,
+            dst: &mut [u8],
+        ) -> Result<RasterInfo, ResvgError> {
+            let (width, height, transform) = compute_region_layout(region, opts)?;
+            render_tree_into(
+                &self.inner,
+                width,
+                height,
+                transform,
+                opts.background_rgba,
+                dst,
+            )
         }
 
         #[scarf(export)]
         pub fn render_png(&self, opts: RenderOptions) -> Result<OwnedBytes, ResvgError> {
-            let pixmap = render_pixmap(&self.inner, opts)?;
+            let (width, height, transform) = compute_layout(self.inner.size(), opts)?;
+            let pixmap =
+                render_tree_pixmap(&self.inner, width, height, transform, opts.background_rgba)?;
             let png = pixmap
                 .encode_png()
                 .map_err(|e| ResvgError::Render(e.to_string()))?;
@@ -263,14 +440,16 @@ pub mod resvg {
 
 #[cfg(test)]
 mod tests {
-    use super::resvg::{FitMode, RenderOptions, Tree};
+    use super::resvg::{FitMode, FontDatabase, Rect, RenderOptions, ResvgError, Tree};
 
-    const SAMPLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+    const SAMPLE_SVG: &[u8] =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16" viewBox="0 0 32 16">
         <rect x="0" y="0" width="16" height="16" fill="rgb(255,0,0)"/>
+        <rect id="hero" x="16" y="0" width="16" height="16" fill="rgb(0,255,0)"/>
     </svg>"#;
 
     #[test]
-    fn renders_red_square() {
+    fn renders_and_crops_region() {
         let tree = Tree::parse(SAMPLE_SVG).unwrap();
         let opts = RenderOptions {
             fit: FitMode::Original,
@@ -278,8 +457,39 @@ mod tests {
             background_rgba: None,
         };
         let info = tree.measure(opts).unwrap();
-        assert_eq!((info.width, info.height, info.byte_len), (16, 16, 1024));
+        assert_eq!((info.width, info.height, info.byte_len), (32, 16, 2048));
         let bytes = tree.render_rgba(opts).unwrap();
         assert_eq!(&bytes[0..4], &[255, 0, 0, 255]);
+
+        let bbox = tree.node_bbox("hero").unwrap();
+        assert_eq!(
+            bbox,
+            Rect {
+                x: 16.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+            }
+        );
+        assert_eq!(tree.node_bbox("missing"), None);
+
+        let mut tile = vec![0u8; 16 * 16 * 4];
+        let tile_info = tree.render_region_rgba_into(opts, bbox, &mut tile).unwrap();
+        assert_eq!(
+            (tile_info.width, tile_info.height, tile_info.byte_len),
+            (16, 16, 1024)
+        );
+        assert_eq!(&tile[0..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn font_database_lifecycle() {
+        let empty = FontDatabase::new_empty();
+        assert_eq!(empty.face_count(), 0);
+        let err = empty.load_font_file("/nonexistent/font.ttf").unwrap_err();
+        assert!(matches!(err, ResvgError::Font(_)));
+
+        let tree = Tree::parse_with_fonts(SAMPLE_SVG, &empty).unwrap();
+        assert_eq!(tree.size().width, 32.0);
     }
 }

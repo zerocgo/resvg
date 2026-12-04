@@ -19,6 +19,9 @@ if err != nil {
 	log.Fatal(err)
 }
 
+// Or stream directly from an io.Reader:
+img, err = resvg.RenderReader(r, resvg.DefaultRenderOptions())
+
 // Parse once, render at multiple sizes/DPIs directly into Go slices:
 tree, err := resvg.TreeParse(svgBytes)
 if err != nil {
@@ -32,7 +35,40 @@ hiDPI, err := tree.RenderImage(resvg.RenderOptions{
 })
 ```
 
-For zero-copy GPU texture uploads, call `tree.RenderRgba(opts)` to receive a `*runtime.OwnedBytes` view backed by Rust memory, or `tree.RenderRgbaInto(opts, dst)` to render directly into a caller-allocated slice.
+##### Reusable Font Database
+
+Scan system fonts once or load custom TTF/OTF/TTC font bytes from memory, and reuse the `*resvg.FontDatabase` across thousands of SVG parses:
+
+```go
+fonts := resvg.FontDatabaseNewSystem()
+defer fonts.Close()
+
+fonts.LoadFontData(customFontBytes)
+// or: err := fonts.LoadFontFile("/path/to/font.ttf")
+
+tree, err := resvg.TreeParseWithFonts(svgBytes, fonts)
+if err != nil {
+	log.Fatal(err)
+}
+defer tree.Close()
+```
+
+##### Node Bounding Boxes & Subregion Tiling
+
+Inspect any SVG element by `id` and render cropped canvas subregions directly into caller-allocated buffers:
+
+```go
+if bbox := tree.NodeBbox("hero"); bbox != nil {
+	info, err := tree.MeasureRegion(resvg.DefaultRenderOptions(), *bbox)
+	if err != nil {
+		log.Fatal(err)
+	}
+	buf := make([]byte, info.ByteLen)
+	_, err = tree.RenderRegionRgbaInto(resvg.DefaultRenderOptions(), *bbox, buf)
+}
+```
+
+For zero-copy GPU texture uploads, call `tree.RenderRgba(opts)` (or `tree.RenderRegionRgba(opts, region)`) to receive a `*runtime.OwnedBytes` view backed by Rust memory, or `tree.RenderRgbaInto(opts, dst)` / `tree.RenderRegionRgbaInto(opts, region, dst)` to render directly into a caller-allocated slice.
 
 #### Benchmarks
 
