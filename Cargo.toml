@@ -12,7 +12,7 @@ repository = "https://github.com/zerocgo/resvg"
 license = "MIT"
 
 [workspace.dependencies]
-resvg = "0.50"
+resvg = { version = "0.50", default-features = false }
 scarf = { git = "https://github.com/ekesti/scarf", rev = "f65b122" }
 
 [workspace.lints.clippy]

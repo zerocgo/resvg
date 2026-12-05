@@ -1,9 +1,14 @@
 #[scarf::bridge]
 pub mod resvg {
-    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+    #[cfg(feature = "system-fonts")]
+    use std::sync::OnceLock;
+    #[cfg(feature = "text")]
+    use std::sync::{Arc, Mutex, MutexGuard};
 
     use ::resvg::tiny_skia::{Color, Pixmap, PixmapMut, Transform};
-    use ::resvg::usvg::{self, fontdb};
+    use ::resvg::usvg;
+    #[cfg(feature = "text")]
+    use ::resvg::usvg::fontdb;
     use scarf::OwnedBytes;
 
     #[scarf(pod)]
@@ -60,6 +65,7 @@ pub mod resvg {
 
     #[scarf(object)]
     pub struct FontDatabase {
+        #[cfg(feature = "text")]
         inner: Mutex<Arc<fontdb::Database>>,
     }
 
@@ -68,6 +74,7 @@ pub mod resvg {
         inner: usvg::Tree,
     }
 
+    #[cfg(feature = "system-fonts")]
     fn system_fontdb() -> Arc<fontdb::Database> {
         static DB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
         Arc::clone(DB.get_or_init(|| {
@@ -77,6 +84,7 @@ pub mod resvg {
         }))
     }
 
+    #[cfg(feature = "text")]
     fn parse_tree(
         svg: &[u8],
         fontdb: Option<Arc<fontdb::Database>>,
@@ -86,6 +94,12 @@ pub mod resvg {
             opt.fontdb = db;
         }
         usvg::Tree::from_data(svg, &opt).map_err(|e| ResvgError::Parse(e.to_string()))
+    }
+
+    #[cfg(not(feature = "text"))]
+    fn parse_tree(svg: &[u8]) -> Result<usvg::Tree, ResvgError> {
+        usvg::Tree::from_data(svg, &usvg::Options::default())
+            .map_err(|e| ResvgError::Parse(e.to_string()))
     }
 
     fn rgba_byte_len(width: u32, height: u32) -> Result<usize, ResvgError> {
@@ -234,12 +248,14 @@ pub mod resvg {
     }
 
     impl FontDatabase {
+        #[cfg(feature = "text")]
         fn lock_db(&self) -> MutexGuard<'_, Arc<fontdb::Database>> {
             self.inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         }
 
+        #[cfg(feature = "text")]
         fn snapshot(&self) -> Arc<fontdb::Database> {
             Arc::clone(&self.lock_db())
         }
@@ -247,57 +263,110 @@ pub mod resvg {
         #[scarf(export)]
         pub fn new_empty() -> Self {
             Self {
+                #[cfg(feature = "text")]
                 inner: Mutex::new(Arc::new(fontdb::Database::new())),
             }
         }
 
         #[scarf(export)]
         pub fn new_system() -> Self {
-            Self {
-                inner: Mutex::new(system_fontdb()),
+            #[cfg(feature = "system-fonts")]
+            {
+                Self {
+                    inner: Mutex::new(system_fontdb()),
+                }
+            }
+            #[cfg(not(feature = "system-fonts"))]
+            {
+                Self::new_empty()
             }
         }
 
         #[scarf(export)]
         pub fn load_font_data(&self, data: &[u8]) {
-            let mut guard = self.lock_db();
-            Arc::make_mut(&mut guard).load_font_data(data.to_vec());
+            #[cfg(feature = "text")]
+            {
+                let mut guard = self.lock_db();
+                Arc::make_mut(&mut guard).load_font_data(data.to_vec());
+            }
+            #[cfg(not(feature = "text"))]
+            {
+                let _ = data;
+            }
         }
 
         #[scarf(export)]
         pub fn load_font_file(&self, path: &str) -> Result<(), ResvgError> {
-            let mut guard = self.lock_db();
-            Arc::make_mut(&mut guard)
-                .load_font_file(path)
-                .map_err(|e| ResvgError::Font(e.to_string()))
+            #[cfg(any(feature = "system-fonts", feature = "memmap-fonts"))]
+            {
+                let mut guard = self.lock_db();
+                Arc::make_mut(&mut guard)
+                    .load_font_file(path)
+                    .map_err(|e| ResvgError::Font(e.to_string()))
+            }
+            #[cfg(all(
+                feature = "text",
+                not(any(feature = "system-fonts", feature = "memmap-fonts"))
+            ))]
+            {
+                let data = std::fs::read(path).map_err(|e| ResvgError::Font(e.to_string()))?;
+                let mut guard = self.lock_db();
+                Arc::make_mut(&mut guard).load_font_data(data);
+                Ok(())
+            }
+            #[cfg(not(feature = "text"))]
+            {
+                let _ = path;
+                Err(ResvgError::Font(
+                    "zerocgo-resvg built without `text` feature".to_string(),
+                ))
+            }
         }
 
         #[scarf(export)]
         pub fn face_count(&self) -> usize {
-            self.lock_db().len()
+            #[cfg(feature = "text")]
+            {
+                self.lock_db().len()
+            }
+            #[cfg(not(feature = "text"))]
+            {
+                0
+            }
         }
     }
 
     impl Tree {
         #[scarf(export)]
         pub fn parse(svg: &[u8]) -> Result<Self, ResvgError> {
-            Ok(Self {
-                inner: parse_tree(svg, None)?,
-            })
+            #[cfg(feature = "text")]
+            let inner = parse_tree(svg, None)?;
+            #[cfg(not(feature = "text"))]
+            let inner = parse_tree(svg)?;
+            Ok(Self { inner })
         }
 
         #[scarf(export)]
         pub fn parse_with_system_fonts(svg: &[u8]) -> Result<Self, ResvgError> {
-            Ok(Self {
-                inner: parse_tree(svg, Some(system_fontdb()))?,
-            })
+            #[cfg(feature = "system-fonts")]
+            let inner = parse_tree(svg, Some(system_fontdb()))?;
+            #[cfg(all(feature = "text", not(feature = "system-fonts")))]
+            let inner = parse_tree(svg, None)?;
+            #[cfg(not(feature = "text"))]
+            let inner = parse_tree(svg)?;
+            Ok(Self { inner })
         }
 
         #[scarf(export)]
         pub fn parse_with_fonts(svg: &[u8], fonts: &FontDatabase) -> Result<Self, ResvgError> {
-            Ok(Self {
-                inner: parse_tree(svg, Some(fonts.snapshot()))?,
-            })
+            #[cfg(feature = "text")]
+            let inner = parse_tree(svg, Some(fonts.snapshot()))?;
+            #[cfg(not(feature = "text"))]
+            let inner = {
+                let _ = fonts;
+                parse_tree(svg)?
+            };
+            Ok(Self { inner })
         }
 
         #[scarf(export)]

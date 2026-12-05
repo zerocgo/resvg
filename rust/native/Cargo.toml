@@ -14,5 +14,14 @@ name = "zerocgo_resvg"
 resvg.workspace = true
 scarf.workspace = true
 
+[features]
+default = ["memmap-fonts", "svgz", "system-fonts", "text"]
+full = ["memmap-fonts", "raster-images", "svgz", "system-fonts", "text"]
+memmap-fonts = ["resvg/memmap-fonts", "text"]
+raster-images = ["resvg/raster-images"]
+svgz = ["resvg/svgz"]
+system-fonts = ["resvg/system-fonts", "text"]
+text = ["resvg/text"]
+
 [lints]
 workspace = true
