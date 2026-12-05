@@ -72,13 +72,14 @@ For zero-copy GPU texture uploads, call `tree.RenderRgba(opts)` (or `tree.Render
 
 #### Benchmarks
 
-Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`, release `cdylib` with `lto = "thin"`):
+Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`, release `cdylib` with `lto = "fat"`, reproducible via `just bench`):
 
-| Workload | Native Rust | `zerocgo/resvg` | Pure Go (`oksvg`) | Speedup vs Go |
-| --- | ---: | ---: | ---: | ---: |
-| Icon 64×64 (`RenderRgbaInto`) | `45.8 µs` | `47.8 µs` (`0 B`) | `240.5 µs` (`53.5 KB`) | **5.0×** |
-| Icon 256×256 (`RenderRgbaInto`) | `328.5 µs` | `339.6 µs` (`0 B`) | `3.49 ms` (`812 KB`) | **10.3×** |
-| Scene 512×512 (`RenderRgbaInto`) | `4.11 ms` | `3.62 ms` (`0 B`) | `22.94 ms` (`4.23 MB`) | **6.3×** |
+| Workload | Time/op | Go Heap Allocs |
+| --- | ---: | ---: |
+| Icon 64x64 (`Tree.RenderRgbaInto`) | `37.4 µs` | `0 B` (`0 allocs`) |
+| Icon 64x64 parse + render (`RenderRgbaInto`) | `47.8 µs` | `0 B` (`0 allocs`) |
+| Icon 256x256 (`Tree.RenderRgbaInto`) | `312 µs` | `0 B` (`0 allocs`) |
+| 64-shape scene 512x512 (`Tree.RenderRgbaInto`) | `2.25 ms` | `0 B` (`0 allocs`) |
 
 ### License
 
