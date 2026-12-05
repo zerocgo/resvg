@@ -68,7 +68,7 @@ if bbox := tree.NodeBbox("hero"); bbox != nil {
 }
 ```
 
-For zero-copy GPU texture uploads, call `tree.RenderRgba(opts)` (or `tree.RenderRegionRgba(opts, region)`) to receive a `*runtime.OwnedBytes` view backed by Rust memory, or `tree.RenderRgbaInto(opts, dst)` / `tree.RenderRegionRgbaInto(opts, region, dst)` to render directly into a caller-allocated slice.
+For zero-copy GPU texture uploads, call `tree.RenderRgba(opts)` (or `tree.RenderRegionRgba(opts, region)`) to receive a `*scarf.OwnedBytes` view backed by Rust memory, or `tree.RenderRgbaInto(opts, dst)` / `tree.RenderRegionRgbaInto(opts, region, dst)` to render directly into a caller-allocated slice.
 
 #### Benchmarks
 
